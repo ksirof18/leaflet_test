@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TMC Viewer</title>
+
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+
+  <style>
+    :root{ --sidebar-w:300px; --gap:10px; }
+    *{ box-sizing:border-box; }
+    body,html{ height:100%; margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+
+    #app{
+      display:grid;
+      grid-template-columns:var(--sidebar-w) 1fr;
+      grid-template-rows:100%;
+      height:100%;
+      width:100%;
+      position:relative;
+      overflow:hidden;
+    }
+
+    #sidebar{
+      height:100%;
+      overflow:auto;
+      padding:16px 14px;
+      border-right:1px solid #eee;
+      background:#fafafa;
+    }
+
+    h1{ font-size:24px; margin:0 0 6px; }
+    .muted{ color:#666; font-size:14px; line-height:1.35; }
+
+    .box{
+      background:#fff;
+      border:1px solid #eee;
+      border-radius:10px;
+      padding:12px;
+      margin:12px 0;
+    }
+
+    .btn{
+      display:inline-block;
+      background:#fff;
+      border:1px solid #ddd;
+      border-radius:8px;
+      padding:8px 12px;
+      cursor:pointer;
+      font-size:14px;
+    }
+    .btn:hover{ background:#f6f6f6; }
+
+    .row{ display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+
+    #layers{ display:flex; flex-direction:column; gap:10px; }
+    .layer-item{ background:#fff; border:1px solid #eee; border-radius:12px; padding:12px; cursor:pointer; }
+    .layer-item.active{ outline:2px solid #4c8bf5; }
+    .layer-title{ font-weight:600; margin-bottom:4px; }
+    .layer-sub{ color:#666; font-size:13px; }
+
+    #map{ width:100%; height:100%; }
+
+    .legend{
+      background:#fff;
+      border:1px solid #e5e5e5;
+      border-radius:12px;
+      padding:12px 14px;
+      box-shadow:0 6px 18px rgba(0,0,0,.08);
+      max-width:360px;
+    }
+    .legend h3{ margin:0 0 6px; font-size:16px; }
+    .legend small{ color:#666; }
+    .legend .entry{ display:flex; align-items:center; gap:10px; margin:8px 0; }
+    .legend .swatch{ width:18px; height:18px; border-radius:4px; border:1px solid rgba(0,0,0,.1); }
+
+    #collapseBtn{
+      position:absolute;
+      left:calc(var(--sidebar-w) - 14px);
+      top:10px;
+      z-index:9999;
+      width:28px;
+      height:28px;
+      display:flex;
+      align-items:center;
+      justify-content:center;
+      border-radius:50%;
+      border:1px solid #ddd;
+      background:#fff;
+      box-shadow:0 2px 8px rgba(0,0,0,.08);
+      cursor:pointer;
+      user-select:none;
+      font-size:16px;
+      line-height:1;
+    }
+    #app.collapsed #collapseBtn{ left:10px; }
+    #app.collapsed{ grid-template-columns:0 1fr !important; }
+    #app.collapsed #sidebar{ width:0 !important; padding:0; border-right:0; }
+    #app.collapsed #sidebar *{ display:none; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <button id="collapseBtn" title="Toggle sidebar">«</button>
+
+    <aside id="sidebar">
+      <h1>TMC Viewer</h1>
+      <p class="muted">
+        Loads per-attribute GeoJSONs and uses embedded legends from
+        <code>FeatureCollection.properties.legend</code>.
+      </p>
+
+      <div class="box">
+        <div class="row" style="gap:8px; align-items:center;">
+          <input id="fileInput" type="file" accept=".geojson,.json" multiple class="btn" />
+          <button class="btn" id="clearBtn">Clear layers</button>
+          <span class="muted" id="fileCount"></span>
+        </div>
+        <div class="muted" style="margin-top:8px;">
+          Load via URL too: <code>?files=925120.geojson,236210.geojson</code>
+        </div>
+      </div>
+
+      <div class="box">
+        <div style="font-weight:700; margin-bottom:6px;">Layers</div>
+        <div id="layers"></div>
+      </div>
+
+      <div class="box">
+        <div style="font-weight:700; margin-bottom:6px;">Tip</div>
+        <div class="muted">
+          Each file should be a <code>FeatureCollection</code> with
+          <code>properties.legend</code> { <em>title_main</em>, <em>title_sub</em>,
+          <em>entries[]</em>, <em>footer[]</em>, <em>ui.position</em>, <em>method</em> }.
+        </div>
+      </div>
+    </aside>
+
+    <main id="map"></main>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    /* ===== Persist & restore ===== */
+    const LS_KEY_FILES = 'tmc_saved_files_v1'; // [{name, text}]
+
+    function loadSavedList(){
+      try { return JSON.parse(localStorage.getItem(LS_KEY_FILES) || '[]'); }
+      catch { return []; }
+    }
+    function saveList(list){
+      try { localStorage.setItem(LS_KEY_FILES, JSON.stringify(list)); }
+      catch(e){ console.warn('Could not persist files (size/quota?):', e); }
+    }
+    function upsertSavedFile(name, text){
+      const list = loadSavedList();
+      const i = list.findIndex(x => x && x.name === name);
+      if (i >= 0) list[i].text = text;
+      else list.push({ name, text });
+      saveList(list);
+    }
+    function clearSavedFiles(){ localStorage.removeItem(LS_KEY_FILES); }
+
+    /* ===== Map setup ===== */
+    const map = L.map('map', { preferCanvas: true }).setView([27.95, -82.46], 9);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 18,
+      attribution: '&copy; OpenStreetMap'
+    }).addTo(map);
+
+    /* Pane to ensure centroid & ring draw above everything */
+    const centroidPane = map.createPane('centroidPane');
+    centroidPane.style.zIndex = 650;            // above vector pane (default 600)
+    centroidPane.style.pointerEvents = 'none';  // let clicks pass through
+
+    /* ===== Collapse / expand sidebar ===== */
+    const appRoot = document.getElementById('app');
+    const collapseBtn = document.getElementById('collapseBtn');
+    const savedCollapsed = localStorage.getItem('tmc_collapsed');
+    if (savedCollapsed === '1') appRoot.classList.add('collapsed');
+
+    function syncCollapseIcon(){
+      collapseBtn.textContent = appRoot.classList.contains('collapsed') ? '»' : '«';
+    }
+    syncCollapseIcon();
+
+    collapseBtn.addEventListener('click', () => {
+      appRoot.classList.toggle('collapsed');
+      localStorage.setItem('tmc_collapsed', appRoot.classList.contains('collapsed') ? '1' : '0');
+      syncCollapseIcon();
+      setTimeout(() => map.invalidateSize(), 100);
+    });
+
+    /* ===== State ===== */
+    const fileInput = document.getElementById('fileInput');
+    const clearBtn  = document.getElementById('clearBtn');
+    const fileCount = document.getElementById('fileCount');
+    const layersUI  = document.getElementById('layers');
+
+    const store = { layers: new Map(), activeId: null };
+
+    function updateFileCount(){
+      fileCount.textContent = store.layers.size
+        ? `${store.layers.size} file${store.layers.size > 1 ? 's' : ''}`
+        : '';
+    }
+
+    /* ===== Helpers ===== */
+    function asSafeName(s){ return (s || '').toString().trim() || 'layer'; }
+
+    function styleFromProps(props){
+      const fill   = props?.fill || '#CDCDCD';
+      const stroke = props?.stroke || '#000000';
+      const fop    = (props?.['fill-opacity'] ?? 0.95);
+      const sw     = (props?.['stroke-width'] ?? 0.2);
+
+      // draw centroid + circle in their own pane so they’re always on top
+      const pane = (props?.layer === 'client_point' ||
+                    props?.layer === 'client_radius' ||
+                    props?.layer === 'client_radius_outline')
+        ? 'centroidPane'
+        : undefined;
+
+      return { pane, color: stroke, weight: +sw, opacity: 1.0, fillColor: fill, fillOpacity: +fop };
+    }
+
+    /* === Force ALL point features to bright yellow centroid markers === */
+    function makeGeoJsonLayer(fc){
+      return L.geoJSON(fc, {
+        style: (feat) => styleFromProps(feat?.properties || {}),
+
+        // Every point feature is rendered as a yellow centroid circle marker
+        pointToLayer: (feat, latlng) => {
+          return L.circleMarker(latlng, {
+            pane: 'centroidPane',   // keep on top
+            color: '#000000',
+            weight: 2,
+            opacity: 1,
+            fillColor: '#ffff00',   // bright yellow
+            fillOpacity: 1.0,
+            radius: 10
+          });
+        }
+      });
+    }
+
+    /* ===== Legend control ===== */
+    const LegendControl = L.Control.extend({
+      onAdd: function(){
+        this._div = L.DomUtil.create('div', 'legend');
+        this.update(null);
+        return this._div;
+      },
+      update: function(legend){
+        const d = this._div;
+        if (!legend){
+          d.innerHTML = `<div class="muted">Select a layer to view legend.</div>`;
+          return;
+        }
+        const title   = legend.title_main || 'Legend';
+        const sub     = legend.title_sub  || '';
+        const entries = Array.isArray(legend.entries) ? legend.entries : [];
+        const footer  = Array.isArray(legend.footer)  ? legend.footer  : [];
+
+        d.innerHTML = `
+          <h3>${title}</h3>
+          ${sub ? `<div class="muted" style="margin-bottom:6px;">${sub}</div>` : ``}
+          <div>
+            ${entries.map(e => `
+              <div class="entry">
+                <span class="swatch" style="background:${(e.fill || '#CDCDCD')}"></span>
+                <span>${e.label || ''}</span>
+              </div>
+            `).join('')}
+          </div>
+          ${footer.length ? `<div class="muted" style="margin-top:8px;">${footer.join('<br/>')}</div>` : ``}
+        `;
+      }
+    });
+    let legendPos = 'topright';
+    const legendCtrl = new LegendControl({ position: legendPos });
+    legendCtrl.addTo(map);
+
+    function setLegendPosition(pos){
+      if (!pos) return;
+      const valid = new Set(['topleft','topright','bottomleft','bottomright']);
+      const wanted = valid.has(pos) ? pos : 'topright';
+      if (wanted === legendPos) return;
+      map.removeControl(legendCtrl);
+      legendPos = wanted;
+      legendCtrl.setPosition(legendPos);
+      legendCtrl.addTo(map);
+    }
+
+    /* ===== UI rendering ===== */
+    function renderLayersUI(){
+      layersUI.innerHTML = '';
+      for (const [id, rec] of store.layers.entries()){
+        const div = document.createElement('div');
+        div.className = 'layer-item' + (store.activeId === id ? ' active' : '');
+        div.dataset.layerId = id;
+        div.innerHTML = `
+          <div class="layer-title">${rec.name}</div>
+          <div class="layer-sub">legend: ${rec.fc?.properties?.legend?.method || 'n/a'}</div>
+        `;
+        div.addEventListener('click', () => activateLayer(id, true));
+        layersUI.appendChild(div);
+      }
+    }
+
+    function activateLayer(id, fit=false){
+      if (!store.layers.has(id)) return;
+
+      if (store.activeId && store.layers.get(store.activeId)?.leafletLayer){
+        map.removeLayer(store.layers.get(store.activeId).leafletLayer);
+      }
+      store.activeId = id;
+
+      const rec = store.layers.get(id);
+      rec.leafletLayer.addTo(map);
+
+      const legend = rec.fc?.properties?.legend || null;
+      legendCtrl.update(legend);
+      setLegendPosition(legend?.ui?.position);
+
+      try{
+        const b = rec.leafletLayer.getBounds();
+        if (fit && b.isValid()) map.fitBounds(b.pad(0.06));
+      }catch(e){}
+
+      renderLayersUI();
+    }
+
+    /* ===== Loaders ===== */
+    async function addFile(name, text){
+      let fc;
+      try { fc = JSON.parse(text); }
+      catch(e){ alert(`Could not parse ${name}: ${e}`); return; }
+
+      if (!fc || fc.type !== 'FeatureCollection'){
+        alert(`${name} is not a FeatureCollection.`);
+        return;
+      }
+
+      const layer = makeGeoJsonLayer(fc);
+      const id = name + '::' + Math.random().toString(36).slice(2);
+      const displayName = asSafeName(fc.name || name.replace(/\.(geo)?json$/i,''));
+
+      store.layers.set(id, { name: displayName, fc, leafletLayer: layer });
+      updateFileCount();
+      renderLayersUI();
+      activateLayer(id, true);
+
+      // persist this file (may fail silently if over quota)
+      upsertSavedFile(name, text);
+    }
+
+    fileInput.addEventListener('change', async (ev) => {
+      const files = Array.from(ev.target.files || []);
+      for (const f of files){
+        const txt = await f.text();
+        await addFile(f.name, txt);
+      }
+      fileInput.value = '';
+    });
+
+    clearBtn.addEventListener('click', () => {
+      for (const [, rec] of store.layers.entries()){
+        try { map.removeLayer(rec.leafletLayer); } catch(e){}
+      }
+      store.layers.clear();
+      store.activeId = null;
+      updateFileCount();
+      renderLayersUI();
+      legendCtrl.update(null);
+      clearSavedFiles(); // forget persisted session
+    });
+
+    /* Load files from URL param ?files=a.geojson,b.geojson */
+    async function loadFromQuery(){
+      const params = new URLSearchParams(location.search);
+      const list = (params.get('files') || '')
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+
+      for (const url of list){
+        try {
+          const res = await fetch(url);
+          const txt = await res.text();
+          const nm = url.split('/').pop() || url;
+          await addFile(nm, txt);
+        } catch(e){
+          console.warn('Failed to fetch', url, e);
+        }
+      }
+    }
+
+    /* Optional: autoload from manifest.json if present in same folder */
+    async function loadFromManifestIfPresent(){
+      try{
+        const res = await fetch('manifest.json', { cache: 'no-store' });
+        if (!res.ok) return; // no manifest; skip
+        const files = await res.json();
+        if (!Array.isArray(files)) return;
+        for (const rel of files){
+          const txt = await (await fetch(rel)).text();
+          const nm = rel.split('/').pop() || rel;
+          await addFile(nm, txt);
+        }
+      }catch(e){}
+    }
+
+    /* Restore last session before query param load */
+    async function restoreFromLocalStorage(){
+      const saved = loadSavedList();
+      if (!saved || !saved.length) return;
+      for (const f of saved){
+        if (!f || !f.name || !f.text) continue;
+        await addFile(f.name, f.text);
+      }
+    }
+
+    /* Kick off */
+    (async function init(){
+      await restoreFromLocalStorage();
+      await loadFromManifestIfPresent(); // safe no-op if missing
+      await loadFromQuery();
+      updateFileCount();
+    })();
+  </script>
+</body>
+</html>
